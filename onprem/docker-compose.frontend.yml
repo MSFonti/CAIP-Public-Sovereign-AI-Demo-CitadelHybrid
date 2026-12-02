@@ -1,0 +1,21 @@
+# Optional add-on: chat + routing frontend. Start after the base stack:
+#   docker compose -f docker-compose.yml -f docker-compose.frontend.yml up -d --build frontend
+# or use scripts/add-frontend.ps1 (writes frontend/.env and starts it).
+services:
+  frontend:
+    build: ../frontend
+    container_name: citadel-frontend
+    env_file: ../frontend/.env
+    environment:
+      LOCAL_GATEWAY_URL: http://apim-gateway:8080
+    volumes:
+      # Optional Log Analytics token written by scripts/add-frontend.ps1 (-RefreshToken)
+      - ../.work/la-token:/run/secrets/la-token:ro
+    ports:
+      - "127.0.0.1:${FRONTEND_PORT:-8088}:8088"
+    depends_on:
+      - apim-gateway
+    networks:
+      - rz-lan
+      - wan
+    restart: unless-stopped

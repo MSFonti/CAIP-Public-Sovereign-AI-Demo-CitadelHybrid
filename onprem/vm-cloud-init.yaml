@@ -1,0 +1,26 @@
+#cloud-config
+# Simulated hospital data centre (NOT Azure Local): Ubuntu + Docker + the on-prem compose stack.
+# Placeholders are replaced by infra/modules/onprem-sim-vm.bicep at deployment time.
+package_update: true
+packages:
+  - docker.io
+  - docker-compose-v2
+  - jq
+  - curl
+write_files:
+  - path: /opt/hybrid-citadel/docker-compose.yml
+    encoding: b64
+    permissions: '0644'
+    content: __COMPOSE_B64__
+  - path: /opt/hybrid-citadel/offline-link.sh
+    encoding: b64
+    permissions: '0755'
+    content: __OFFLINE_B64__
+  - path: /opt/hybrid-citadel/.env
+    encoding: b64
+    permissions: '0600'
+    content: __ENV_B64__
+runcmd:
+  - systemctl enable --now docker
+  - usermod -aG docker __ADMIN_USER__
+  - [ bash, -c, "cd /opt/hybrid-citadel && docker compose up -d" ]

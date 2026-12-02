@@ -1,0 +1,147 @@
+// =============================================================================================
+// Hybrid AI Citadel – Nachweis-Abfragen (Log Analytics Workspace der Demo)
+// Quellen:
+//   AppTraces / AppRequests / AppMetrics  : Application Insights (workspace-based), BEIDE Gateways
+//                                           (self-hosted und managed). Trace-Eigenschaften "citadel.*"
+//                                           stammen aus der Policy (trace mit metadata).
+//   ApiManagementGatewayLogs              : Resource Logs des MANAGED Gateways (Cloud-Eingang)
+//   ApiManagementGatewayLlmLog            : LLM-Logs (Token) des managed Gateways, falls befüllt
+// Hinweise:
+//   * Ingestion-Verzögerung: typischerweise einige Minuten.
+//   * Telemetrie des selbst gehosteten Gateways während eines Link-Unterbruchs erreicht Azure nicht.
+//   * Application Insights ist kein Audit-System; für regulatorische Nachweise einen dauerhaften
+//     Pfad (z. B. log-to-eventhub -> Sentinel/Archiv) ergänzen.
+// Jede Abfrage einzeln markieren und ausführen.
+// =============================================================================================
+
+
+// ---------------------------------------------------------------------------------------------
+// 1) Entscheidungsprotokoll: jede Anfrage mit deklarierter/effektiver Klasse, Grund, Route, Gateway
+// ---------------------------------------------------------------------------------------------
+AppTraces
+| where TimeGenerated > ago(24h)
+| extend decision = tostring(Properties["citadel.decision"])
+| where isnotempty(decision)
+| project TimeGenerated,
+          decision,
+          declared  = tostring(Properties["citadel.declared"]),
+          class     = tostring(Properties["citadel.class"]),
+          reason    = tostring(Properties["citadel.reason"]),
+          route     = tostring(Properties["citadel.route"]),
+          model     = tostring(Properties["citadel.model"]),
+          gateway   = tostring(Properties["citadel.gateway"]),
+          caller    = tostring(Properties["citadel.caller"]),
+          requestId = tostring(Properties["citadel.request-id"])
+| order by TimeGenerated desc
+
+
+// ---------------------------------------------------------------------------------------------
+// 2) Anfragen pro Klasse und Route (Kernaussage: C3 nur lokal)
+// ---------------------------------------------------------------------------------------------
+AppTraces
+| where TimeGenerated > ago(24h)
+| extend decision = tostring(Properties["citadel.decision"])
+| where isnotempty(decision)
+| summarize Anfragen = count()
+    by Klasse = tostring(Properties["citadel.class"]),
+       Route = tostring(Properties["citadel.route"]),
+       Entscheid = decision,
+       Gateway = tostring(Properties["citadel.gateway"])
+| order by Klasse desc, Route asc
+
+
+// ---------------------------------------------------------------------------------------------
+// 3) Kontrollfrage: hat je eine C3-Anfrage ein Cloud-Modell erreicht? (Erwartung: 0 Zeilen)
+// ---------------------------------------------------------------------------------------------
+AppTraces
+| where TimeGenerated > ago(30d)
+| where tostring(Properties["citadel.class"]) == "C3"
+| where tostring(Properties["citadel.decision"]) == "routed"
+| where tostring(Properties["citadel.route"]) != "local"
+| project TimeGenerated, route = tostring(Properties["citadel.route"]), gateway = tostring(Properties["citadel.gateway"])
+
+
+// ---------------------------------------------------------------------------------------------
+// 4) Abgewiesene C3-Anfragen am Cloud-Gateway (403)
+// ---------------------------------------------------------------------------------------------
+AppTraces
+| where TimeGenerated > ago(24h)
+| where tostring(Properties["citadel.decision"]) == "refused"
+| project TimeGenerated,
+          reason  = tostring(Properties["citadel.reason"]),
+          declared = tostring(Properties["citadel.declared"]),
+          caller  = tostring(Properties["citadel.caller"]),
+          gateway = tostring(Properties["citadel.gateway"])
+| order by TimeGenerated desc
+
+// Gegenprobe in den Resource Logs des managed Gateways:
+ApiManagementGatewayLogs
+| where TimeGenerated > ago(24h)
+| where ApiId == "healthcare-ai" and ResponseCode == 403
+| project TimeGenerated, ResponseCode, ApimSubscriptionId, CallerIpAddress, Url, TraceRecords
+| order by TimeGenerated desc
+
+
+// ---------------------------------------------------------------------------------------------
+// 5) PII-Umklassierungen: Label fehlte oder war tiefer, lokale Prüfung fand AHV/IBAN -> C3
+// ---------------------------------------------------------------------------------------------
+AppTraces
+| where TimeGenerated > ago(24h)
+| where tostring(Properties["citadel.reason"]) == "pii-detected"
+| project TimeGenerated,
+          declared = tostring(Properties["citadel.declared"]),
+          effective = tostring(Properties["citadel.class"]),
+          pii      = tostring(Properties["citadel.pii"]),
+          route    = tostring(Properties["citadel.route"]),
+          gateway  = tostring(Properties["citadel.gateway"])
+| order by TimeGenerated desc
+
+
+// ---------------------------------------------------------------------------------------------
+// 6) Tokens pro Aufrufer (Zugriffsvertrag), Klasse und Route – llm-emit-token-metric
+//    Metriknamen und Dimensionen bei Bedarf in AppMetrics prüfen (| distinct Name).
+// ---------------------------------------------------------------------------------------------
+AppMetrics
+| where TimeGenerated > ago(24h)
+| where Name in ("Total Tokens", "Prompt Tokens", "Completion Tokens")
+| extend subscription = tostring(Properties["Subscription ID"]),
+         class = tostring(Properties["class"]),
+         route = tostring(Properties["route"])
+| summarize Tokens = sum(Sum) by Name, subscription, class, route
+| order by subscription asc, Name asc
+
+// Managed Gateway: Token-Verbrauch aus den LLM-Logs (ohne Prompt-/Antworttext; Nachrichten-Logging ist deaktiviert)
+ApiManagementGatewayLlmLog
+| where TimeGenerated > ago(24h)
+| summarize Prompt = sum(PromptTokens), Completion = sum(CompletionTokens), Total = sum(TotalTokens) by DeploymentName, ModelName
+
+
+// ---------------------------------------------------------------------------------------------
+// 7) Budget-Verletzungen (429) und saubere Ausfälle bei getrenntem Link (503)
+//    Protokollierte Antwort-Header (x-citadel-*) liegen in Properties; den genauen Eigenschaftsnamen
+//    bei Bedarf über die Spalte "props" prüfen.
+// ---------------------------------------------------------------------------------------------
+AppRequests
+| where TimeGenerated > ago(24h)
+| where ResultCode in ("429", "503")
+| project TimeGenerated, ResultCode, Name, DurationMs,
+          route = tostring(Properties["Response-x-citadel-route"]),
+          props = Properties
+| order by TimeGenerated desc
+
+AppTraces
+| where TimeGenerated > ago(24h)
+| where tostring(Properties["citadel.decision"]) startswith "error:" or tostring(Properties["citadel.decision"]) == "backend-unavailable"
+| project TimeGenerated, decision = tostring(Properties["citadel.decision"]), class = tostring(Properties["citadel.class"]), route = tostring(Properties["citadel.route"]), Message
+| order by TimeGenerated desc
+
+
+// ---------------------------------------------------------------------------------------------
+// 8) Wo wurde verarbeitet? Aufrufe je Azure-OpenAI-Konto (Switzerland North vs. EU Data Zone)
+//    Diagnoseprotokolle der Konten (Kategoriegruppe allLogs). Spaltennamen je nach Kategorie prüfen.
+// ---------------------------------------------------------------------------------------------
+AzureDiagnostics
+| where TimeGenerated > ago(24h)
+| where ResourceProvider == "MICROSOFT.COGNITIVESERVICES"
+| summarize Aufrufe = count() by Resource, Category, OperationName
+| order by Resource asc

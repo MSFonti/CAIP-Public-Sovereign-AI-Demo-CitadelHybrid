@@ -1,0 +1,22 @@
+# Optional add-on for the simulation VM (-Stage Vm): chat + routing frontend next to the gateway.
+# Paths are relative to /opt/hybrid-citadel on the VM. Deployed by: scripts/add-frontend.ps1 -Vm
+#   docker compose -f docker-compose.yml -f docker-compose.frontend.yml up -d --build frontend
+# The port is bound to 127.0.0.1 on the VM; reach it with an SSH tunnel (add-frontend.ps1 -Vm -Tunnel).
+services:
+  frontend:
+    build: ./frontend
+    container_name: citadel-frontend
+    env_file: ./frontend/.env
+    environment:
+      LOCAL_GATEWAY_URL: http://apim-gateway:8080
+      # Log Analytics token of the VM managed identity (role "Log Analytics Reader"), relayed by imds-proxy
+      LA_TOKEN_IMDS_URL: http://imds-proxy/metadata/identity/oauth2/token
+    ports:
+      - "127.0.0.1:${FRONTEND_PORT:-8088}:8088"
+    depends_on:
+      - apim-gateway
+      - imds-proxy
+    networks:
+      - rz-lan
+      - wan
+    restart: unless-stopped

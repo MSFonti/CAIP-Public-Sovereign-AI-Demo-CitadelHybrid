@@ -1,0 +1,33 @@
+<!--
+  Hybrid AI Citadel: product policy = ACCESS CONTRACT (policy as code)
+  =====================================================================
+  Every caller (app or agent) receives an API Management subscription to exactly one product.
+  The product is the access contract: which APIs, and how many tokens per minute.
+
+  llm-token-limit
+    * counter-key: one counter per subscription (= per caller and contract)
+    * tokens-per-minute: replaced at deployment time (placeholder below), see
+      infra/modules/apim-ai-gateway.bicep (klinikTokensPerMinute, budgetDemoTokensPerMinute)
+    * estimate-prompt-tokens="false": counts the real usage reported by the model; the request
+      that crosses the limit is still answered, the following requests receive 429 Too Many Requests
+      until the window resets (see Learn: llm-token-limit, "Considerations for token counts").
+    * Supported on the managed and the self-hosted gateway. Each gateway keeps its own counter
+      (no aggregation across gateways); during a link outage the local counter keeps working.
+
+  Response headers x-citadel-tokens-remaining / x-citadel-tokens-consumed make the budget visible.
+-->
+<policies>
+    <inbound>
+        <base />
+        <llm-token-limit counter-key="@(context.Subscription.Id)" tokens-per-minute="__TOKENS_PER_MINUTE__" estimate-prompt-tokens="false" remaining-tokens-header-name="x-citadel-tokens-remaining" tokens-consumed-header-name="x-citadel-tokens-consumed" />
+    </inbound>
+    <backend>
+        <base />
+    </backend>
+    <outbound>
+        <base />
+    </outbound>
+    <on-error>
+        <base />
+    </on-error>
+</policies>

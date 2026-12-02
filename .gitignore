@@ -1,0 +1,11 @@
+# Secrets and generated environment files (never commit)
+.citadel.env
+.citadel.state.json
+.work/
+onprem/.env
+requests/.env
+frontend/.env
+
+# Local tooling
+*.log
+.DS_Store

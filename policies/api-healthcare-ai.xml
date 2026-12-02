@@ -1,0 +1,453 @@
+<!--
+  Hybrid AI Citadel: API policy for "healthcare-ai" (policy as code)
+  ==================================================================
+  The SAME policy runs on both gateways of one API Management instance:
+    * self-hosted gateway "spital-rz-gateway": container in the hospital data centre
+      (demo: Docker; production: Azure Local / Arc-enabled AKS)
+    * managed gateway: cloud entry point in Azure Switzerland North
+  Gateway-specific behaviour is selected with context.Deployment.Gateway.IsManaged.
+
+  Pipeline per request
+    1 WHO       Caller = APIM subscription (access contract, header "api-key").
+                The token budget per contract is enforced at product scope
+                (product-access-contract.xml, runs first through <base />).
+                Entra ID validation is prepared below (commented out).
+    2 CLASSIFY  Declared label (header x-data-class) plus a local PII scan of the body
+                (Swiss AHV/AVS number, Swiss IBAN). PII always escalates to C3.
+                A missing or unknown label is treated as C3 (fail-safe).
+    3 ENFORCE   The managed (cloud) gateway refuses C3 with 403.
+    4 ROUTE     C3 -> local model (on premises), C2 -> Azure Switzerland North
+                (regional Standard deployment), C0/C1 -> EU Data Zone (DataZoneStandard).
+                The request body is normalised per backend (OpenAI v1 chat completions format).
+    5 EVIDENCE  LLM token metrics with dimensions class/route and one structured trace per
+                decision (Application Insights / Log Analytics). Prompt and completion text
+                are never written to the logs by this policy.
+
+  Policies used here and their self-hosted gateway support (API Management policy reference):
+    llm-token-limit, llm-emit-token-metric, trace, set-backend-service, set-body,
+    return-response, choose, validate-azure-ad-token: supported on self-hosted.
+    authentication-managed-identity: on a self-hosted gateway only with
+    authentication-provider="WorkloadIdentity" (Kubernetes + Entra Workload ID). The Docker demo
+    therefore uses an API key from a secret named value on the self-hosted gateway and the APIM
+    managed identity on the managed gateway.
+
+  XML notes: attributes that contain C# string literals use single quotes; the C# operator
+  for logical AND is written as the entity-encoded form and generic type arguments as
+  &lt;T&gt;. API Management decodes these entities when it loads the policy (format "xml").
+
+  Demo only, synthetic data only. Validate in a test API before any production use.
+-->
+<policies>
+    <inbound>
+        <!-- Product scope (access contract) runs first: llm-token-limit per subscription. -->
+        <base />
+
+        <!-- ===== 0  Context ===== -->
+        <set-variable name="citadel-gateway" value='@(context.Deployment.Gateway.IsManaged ? "managed-cloud" : "self-hosted:" + context.Deployment.Gateway.Id)' />
+        <set-variable name="citadel-caller" value='@(context.Subscription != null ? context.Subscription.Name : "anonymous")' />
+        <set-variable name="citadel-request-id" value="@(context.RequestId.ToString())" />
+
+        <!-- ===== 1  WHO: caller identity and access contract =====
+             Demo: the APIM subscription key (header "api-key") identifies the caller. Its product is
+             the access contract that carries the token budget.
+             Production: bind every app and agent to an Entra ID identity as well. Uncomment and adapt
+             the block below (named values entra-tenant-id and entra-audience are created by the
+             deployment). On the self-hosted gateway the signing keys are fetched from
+             login.microsoftonline.com, so plan for cached keys during a link outage.
+
+        <validate-azure-ad-token tenant-id="{{entra-tenant-id}}" header-name="Authorization" failed-validation-httpcode="401" failed-validation-error-message="Entra ID token missing or invalid">
+            <audiences>
+                <audience>{{entra-audience}}</audience>
+            </audiences>
+            <required-claims>
+                <claim name="roles" match="any">
+                    <value>Citadel.Caller</value>
+                </claim>
+            </required-claims>
+        </validate-azure-ad-token>
+        -->
+
+        <!-- ===== 2  CLASSIFY ===== -->
+        <!-- 2a  Reject anything that is not a JSON object (the classifier and the router need JSON). -->
+        <set-variable name="request-is-json" value='@{
+            string b = context.Request.Body != null ? context.Request.Body.As&lt;string&gt;(preserveContent: true) : "";
+            return b.TrimStart().StartsWith("{");
+        }' />
+        <choose>
+            <when condition='@(!(bool)context.Variables["request-is-json"])'>
+                <return-response>
+                    <set-status code="400" reason="Bad Request" />
+                    <set-header name="Content-Type" exists-action="override">
+                        <value>application/json; charset=utf-8</value>
+                    </set-header>
+                    <set-body>{"error":{"code":"CitadelInvalidRequest","message":"Erwartet wird ein JSON-Body im OpenAI-Format (chat completions)."}}</set-body>
+                </return-response>
+            </when>
+        </choose>
+
+        <!-- 2b  Declared label. The app passes the sensitivity label of its grounding data.
+                 Production: the app reads the Microsoft Purview label (MIP SDK); the label claim is bound
+                 to the caller's Entra identity and access contract. Unknown values become C3 below. -->
+        <set-variable name="declared-class" value='@{
+            string raw = context.Request.Headers.GetValueOrDefault("x-data-class", "").Trim().ToUpperInvariant();
+            if (raw == "") { return "NONE"; }
+            if (raw == "C0" || raw == "PUBLIC" || raw == "OEFFENTLICH") { return "C0"; }
+            if (raw == "C1" || raw == "INTERNAL" || raw == "INTERN") { return "C1"; }
+            if (raw == "C2" || raw == "CONFIDENTIAL" || raw == "VERTRAULICH") { return "C2"; }
+            if (raw == "C3" || raw == "SECRET" || raw == "HIGHLY-CONFIDENTIAL" || raw == "GEHEIM") { return "C3"; }
+            return "INVALID";
+        }' />
+
+        <!-- 2c  Local PII check (second line of defence, runs on the gateway itself).
+                 AHV/AVS number: 756.xxxx.xxxx.xx (dots, hyphens, spaces or no separator).
+                 Swiss IBAN: CH + 2 check digits + 17 alphanumerics, optional single spaces.
+                 Production: add the Azure AI Language PII container next to the gateway. -->
+        <set-variable name="pii-types" value='@{
+            string body = context.Request.Body != null ? context.Request.Body.As&lt;string&gt;(preserveContent: true) : "";
+            var found = new List&lt;string&gt;();
+            if (Regex.IsMatch(body, @"\b756[.\- ]?\d{4}[.\- ]?\d{4}[.\- ]?\d{2}\b")) { found.Add("AHV"); }
+            if (Regex.IsMatch(body, @"\bCH\d{2}(?: ?[0-9A-Z]){17}\b", RegexOptions.IgnoreCase)) { found.Add("IBAN-CH"); }
+            return string.Join(",", found);
+        }' />
+
+        <!-- 2d  Effective class: PII escalates to C3, a valid label is used as is, everything else is C3. -->
+        <set-variable name="effective-class" value='@{
+            string declared = (string)context.Variables["declared-class"];
+            string pii = (string)context.Variables["pii-types"];
+            if (pii.Length > 0) { return "C3"; }
+            if (declared == "C0" || declared == "C1" || declared == "C2" || declared == "C3") { return declared; }
+            return "C3";
+        }' />
+        <set-variable name="class-reason" value='@{
+            string declared = (string)context.Variables["declared-class"];
+            string pii = (string)context.Variables["pii-types"];
+            if (pii.Length > 0 &amp;&amp; declared != "C3") { return "pii-detected"; }
+            if (declared == "NONE") { return "missing-label"; }
+            if (declared == "INVALID") { return "unknown-label"; }
+            return "label";
+        }' />
+        <!-- The label header is not forwarded to any model backend. -->
+        <set-header name="x-data-class" exists-action="delete" />
+
+        <!-- ===== 3  ENFORCE: C3 never reaches a cloud model =====
+             The managed gateway refuses C3. Note: the request did reach the managed gateway in
+             Switzerland North; it is neither forwarded to a model nor logged with content. The primary
+             control is that on-premises apps only know the local gateway endpoint. -->
+        <choose>
+            <when condition='@(context.Deployment.Gateway.IsManaged &amp;&amp; (string)context.Variables["effective-class"] == "C3")'>
+                <trace source="hybrid-citadel" severity="information">
+                    <message>@{
+                        return new JObject(
+                            new JProperty("event", "citadel-decision"),
+                            new JProperty("decision", "refused"),
+                            new JProperty("requestId", (string)context.Variables["citadel-request-id"]),
+                            new JProperty("gateway", (string)context.Variables["citadel-gateway"]),
+                            new JProperty("caller", (string)context.Variables["citadel-caller"]),
+                            new JProperty("declared", (string)context.Variables["declared-class"]),
+                            new JProperty("class", (string)context.Variables["effective-class"]),
+                            new JProperty("reason", (string)context.Variables["class-reason"]),
+                            new JProperty("pii", (string)context.Variables["pii-types"]),
+                            new JProperty("route", "refused")
+                        ).ToString(Newtonsoft.Json.Formatting.None);
+                    }</message>
+                    <metadata name="citadel.decision" value="refused" />
+                    <metadata name="citadel.request-id" value='@((string)context.Variables["citadel-request-id"])' />
+                    <metadata name="citadel.gateway" value='@((string)context.Variables["citadel-gateway"])' />
+                    <metadata name="citadel.caller" value='@((string)context.Variables["citadel-caller"])' />
+                    <metadata name="citadel.declared" value='@{ var v = (string)context.Variables["declared-class"]; return string.IsNullOrEmpty(v) ? "-" : v; }' />
+                    <metadata name="citadel.class" value='@((string)context.Variables["effective-class"])' />
+                    <metadata name="citadel.reason" value='@{ var v = (string)context.Variables["class-reason"]; return string.IsNullOrEmpty(v) ? "-" : v; }' />
+                    <metadata name="citadel.pii" value='@{ var v = (string)context.Variables["pii-types"]; return string.IsNullOrEmpty(v) ? "-" : v; }' />
+                    <metadata name="citadel.route" value="refused" />
+                </trace>
+                <return-response>
+                    <set-status code="403" reason="Forbidden" />
+                    <set-header name="Content-Type" exists-action="override">
+                        <value>application/json; charset=utf-8</value>
+                    </set-header>
+                    <set-header name="x-citadel-class" exists-action="override">
+                        <value>C3</value>
+                    </set-header>
+                    <set-header name="x-citadel-declared" exists-action="override">
+                        <value>@((string)context.Variables["declared-class"])</value>
+                    </set-header>
+                    <set-header name="x-citadel-reason" exists-action="override">
+                        <value>@((string)context.Variables["class-reason"])</value>
+                    </set-header>
+                    <set-header name="x-citadel-route" exists-action="override">
+                        <value>refused</value>
+                    </set-header>
+                    <set-header name="x-citadel-gateway" exists-action="override">
+                        <value>@((string)context.Variables["citadel-gateway"])</value>
+                    </set-header>
+                    <set-header name="x-citadel-request-id" exists-action="override">
+                        <value>@((string)context.Variables["citadel-request-id"])</value>
+                    </set-header>
+                    <set-body>@{
+                        return new JObject(
+                            new JProperty("error", new JObject(
+                                new JProperty("code", "CitadelClassViolation"),
+                                new JProperty("message", "C3 darf die Cloud nicht erreichen. Bitte das lokale Gateway im Spital-Rechenzentrum verwenden."),
+                                new JProperty("class", "C3"),
+                                new JProperty("reason", (string)context.Variables["class-reason"])
+                            ))
+                        ).ToString(Newtonsoft.Json.Formatting.None);
+                    }</set-body>
+                </return-response>
+            </when>
+        </choose>
+
+        <!-- ===== 4  ROUTE by data class ===== -->
+        <choose>
+            <!-- C3 (secret / professional secrecy / patient data) and everything unknown: stays local. -->
+            <when condition='@((string)context.Variables["effective-class"] == "C3")'>
+                <set-variable name="route" value="local" />
+                <set-variable name="target-model" value="{{local-model-name}}" />
+                <set-variable name="reasoning-effort" value="n/a" />
+                <set-backend-service backend-id="local-llm" />
+            </when>
+            <!-- C2 (confidential): regional Standard deployment in Azure Switzerland North. -->
+            <when condition='@((string)context.Variables["effective-class"] == "C2")'>
+                <set-variable name="route" value="azure-ch-north" />
+                <set-variable name="target-model" value="{{ch-deployment-name}}" />
+                <set-variable name="reasoning-effort" value="{{ch-reasoning-effort}}" />
+                <set-backend-service backend-id="foundry-ch-north" />
+                <!-- Optional extension for cloud routes only (C3 text must not go to a cloud service):
+                <llm-content-safety backend-id="content-safety" shield-prompt="true" />
+                -->
+            </when>
+            <!-- C0 (public) and C1 (internal): EU Data Zone deployment. -->
+            <otherwise>
+                <set-variable name="route" value="azure-eu-datazone" />
+                <set-variable name="target-model" value="{{eu-deployment-name}}" />
+                <set-variable name="reasoning-effort" value="{{eu-reasoning-effort}}" />
+                <set-backend-service backend-id="foundry-eu-datazone" />
+            </otherwise>
+        </choose>
+
+        <!-- ===== 5  NORMALISE the body per backend (OpenAI v1 chat completions format) =====
+             Local OpenAI-compatible runtime: classic max_tokens, sampling parameters allowed.
+             Azure OpenAI GPT-5 family (reasoning models): max_completion_tokens only, no temperature
+             or top_p; reasoning_effort from a named value. If reasoning is enabled, 1024 tokens of
+             headroom are added because reasoning tokens count against max_completion_tokens. -->
+        <set-body>@{
+            JObject body = context.Request.Body.As&lt;JObject&gt;(preserveContent: true);
+            string route = (string)context.Variables["route"];
+            body["model"] = (string)context.Variables["target-model"];
+            if (route == "local") {
+                if (body["max_tokens"] == null &amp;&amp; body["max_completion_tokens"] != null) {
+                    body["max_tokens"] = body["max_completion_tokens"];
+                    body.Remove("max_completion_tokens");
+                }
+            } else {
+                int requested = 800;
+                if (body["max_completion_tokens"] != null) { requested = (int)body["max_completion_tokens"]; }
+                else if (body["max_tokens"] != null) { requested = (int)body["max_tokens"]; }
+                body.Remove("max_tokens");
+                body.Remove("temperature");
+                body.Remove("top_p");
+                string effort = (string)context.Variables["reasoning-effort"];
+                if (body["reasoning_effort"] == null) { body["reasoning_effort"] = effort; }
+                body["max_completion_tokens"] = (effort == "none") ? requested : requested + 1024;
+            }
+            return body.ToString(Newtonsoft.Json.Formatting.None);
+        }</set-body>
+
+        <!-- ===== 6  BACKEND AUTHENTICATION =====
+             Never forward the caller's credentials to a model backend. -->
+        <set-header name="api-key" exists-action="delete" />
+        <set-header name="Ocp-Apim-Subscription-Key" exists-action="delete" />
+        <set-header name="Authorization" exists-action="delete" />
+        <choose>
+            <!-- Managed gateway: system-assigned managed identity of API Management
+                 (role "Cognitive Services OpenAI User" on both Azure OpenAI accounts). -->
+            <when condition='@((string)context.Variables["route"] != "local" &amp;&amp; context.Deployment.Gateway.IsManaged)'>
+                <authentication-managed-identity resource="https://cognitiveservices.azure.com" />
+            </when>
+            <!-- Self-hosted gateway on an Azure VM without account keys (key auth disabled by policy):
+                 token of the VM system-assigned managed identity, relayed by the imds-proxy container (onprem/docker-compose.yml)
+                 because the gateway's X-Forwarded-For header is rejected by IMDS. Cached until shortly before it expires.
+                 Role "Cognitive Services OpenAI User" for the VM identity is granted in main.bicep. -->
+            <when condition='@((string)context.Variables["route"] != "local" &amp;&amp; "{{self-hosted-auth}}" == "imds")'>
+                <cache-lookup-value key="citadel-imds-token" variable-name="imds-token" />
+                <choose>
+                    <when condition='@(!context.Variables.ContainsKey("imds-token"))'>
+                        <send-request mode="new" response-variable-name="imds-response" timeout="5" ignore-error="true">
+                            <set-url>http://imds-proxy/metadata/identity/oauth2/token?api-version=2018-02-01&amp;resource=https%3A%2F%2Fcognitiveservices.azure.com</set-url>
+                            <set-method>GET</set-method>
+                        </send-request>
+                        <set-variable name="imds-token" value='@{ var r = context.Variables["imds-response"] as IResponse; if (r == null || r.StatusCode != 200) { return ""; } return (string)r.Body.As&lt;JObject&gt;()["access_token"]; }' />
+                        <trace source="hybrid-citadel" severity="information">
+                            <message>@{ var r = context.Variables["imds-response"] as IResponse; var t = (string)context.Variables["imds-token"]; return "imds status=" + (r == null ? "null" : r.StatusCode.ToString()) + " tokenLength=" + t.Length + ((r != null &amp;&amp; t.Length == 0) ? " body=" + r.Body.As&lt;string&gt;(preserveContent: true) : ""); }</message>
+                        </trace>
+                        <choose>
+                            <when condition='@(((string)context.Variables["imds-token"]).Length > 0)'>
+                                <cache-store-value key="citadel-imds-token" value='@((string)context.Variables["imds-token"])' duration="3000" />
+                            </when>
+                        </choose>
+                    </when>
+                </choose>
+                <set-header name="Authorization" exists-action="override">
+                    <value>@("Bearer " + (string)context.Variables["imds-token"])</value>
+                </set-header>
+            </when>
+            <!-- Self-hosted gateway (Docker demo with key auth): key from a secret named value.
+                 Production on Arc-enabled AKS: authentication-managed-identity with
+                 authentication-provider="WorkloadIdentity" and key auth disabled on the accounts. -->
+            <when condition='@((string)context.Variables["route"] == "azure-ch-north")'>
+                <set-header name="api-key" exists-action="override">
+                    <value>{{aoai-ch-key}}</value>
+                </set-header>
+            </when>
+            <when condition='@((string)context.Variables["route"] == "azure-eu-datazone")'>
+                <set-header name="api-key" exists-action="override">
+                    <value>{{aoai-eu-key}}</value>
+                </set-header>
+            </when>
+        </choose>
+
+        <!-- ===== 7  EVIDENCE: token metrics per caller, class and route (Application Insights) ===== -->
+        <llm-emit-token-metric namespace="hybrid-citadel">
+            <dimension name="Subscription ID" />
+            <dimension name="Gateway ID" />
+            <dimension name="class" value='@((string)context.Variables["effective-class"])' />
+            <dimension name="route" value='@((string)context.Variables["route"])' />
+        </llm-emit-token-metric>
+
+        <!-- ===== 8  EVIDENCE: one structured decision record per request (metadata only) ===== -->
+        <trace source="hybrid-citadel" severity="information">
+            <message>@{
+                return new JObject(
+                    new JProperty("event", "citadel-decision"),
+                    new JProperty("decision", "routed"),
+                    new JProperty("requestId", (string)context.Variables["citadel-request-id"]),
+                    new JProperty("gateway", (string)context.Variables["citadel-gateway"]),
+                    new JProperty("caller", (string)context.Variables["citadel-caller"]),
+                    new JProperty("declared", (string)context.Variables["declared-class"]),
+                    new JProperty("class", (string)context.Variables["effective-class"]),
+                    new JProperty("reason", (string)context.Variables["class-reason"]),
+                    new JProperty("pii", (string)context.Variables["pii-types"]),
+                    new JProperty("route", (string)context.Variables["route"]),
+                    new JProperty("model", (string)context.Variables["target-model"])
+                ).ToString(Newtonsoft.Json.Formatting.None);
+            }</message>
+            <metadata name="citadel.decision" value="routed" />
+            <metadata name="citadel.request-id" value='@((string)context.Variables["citadel-request-id"])' />
+            <metadata name="citadel.gateway" value='@((string)context.Variables["citadel-gateway"])' />
+            <metadata name="citadel.caller" value='@((string)context.Variables["citadel-caller"])' />
+            <metadata name="citadel.declared" value='@{ var v = (string)context.Variables["declared-class"]; return string.IsNullOrEmpty(v) ? "-" : v; }' />
+            <metadata name="citadel.class" value='@((string)context.Variables["effective-class"])' />
+            <metadata name="citadel.reason" value='@{ var v = (string)context.Variables["class-reason"]; return string.IsNullOrEmpty(v) ? "-" : v; }' />
+            <metadata name="citadel.pii" value='@{ var v = (string)context.Variables["pii-types"]; return string.IsNullOrEmpty(v) ? "-" : v; }' />
+            <metadata name="citadel.route" value='@((string)context.Variables["route"])' />
+            <metadata name="citadel.model" value='@((string)context.Variables["target-model"])' />
+        </trace>
+    </inbound>
+
+    <backend>
+        <!-- Generous timeout: CPU-only local inference on a laptop can take a while. -->
+        <forward-request timeout="120" />
+    </backend>
+
+    <outbound>
+        <base />
+        <!-- Make the decision visible to the caller (and to the demo audience). -->
+        <set-header name="x-citadel-class" exists-action="override">
+            <value>@((string)context.Variables["effective-class"])</value>
+        </set-header>
+        <set-header name="x-citadel-declared" exists-action="override">
+            <value>@((string)context.Variables["declared-class"])</value>
+        </set-header>
+        <set-header name="x-citadel-reason" exists-action="override">
+            <value>@((string)context.Variables["class-reason"])</value>
+        </set-header>
+        <set-header name="x-citadel-route" exists-action="override">
+            <value>@((string)context.Variables["route"])</value>
+        </set-header>
+        <set-header name="x-citadel-model" exists-action="override">
+            <value>@((string)context.Variables["target-model"])</value>
+        </set-header>
+        <set-header name="x-citadel-gateway" exists-action="override">
+            <value>@((string)context.Variables["citadel-gateway"])</value>
+        </set-header>
+        <set-header name="x-citadel-pii" exists-action="override">
+            <value>@(((string)context.Variables["pii-types"]).Length > 0 ? (string)context.Variables["pii-types"] : "none")</value>
+        </set-header>
+        <set-header name="x-citadel-request-id" exists-action="override">
+            <value>@((string)context.Variables["citadel-request-id"])</value>
+        </set-header>
+    </outbound>
+
+    <on-error>
+        <base />
+        <!-- Backend not reachable (for example the link to Azure is down): fail cleanly with 503.
+             The request is deliberately NOT re-routed to another target (no silent downgrade). -->
+        <choose>
+            <when condition='@(context.LastError != null &amp;&amp; (context.LastError.Source == "forward-request" || context.LastError.Reason == "BackendConnectionFailure"))'>
+                <trace source="hybrid-citadel" severity="error">
+                    <message>@{
+                        return new JObject(
+                            new JProperty("event", "citadel-decision"),
+                            new JProperty("decision", "backend-unavailable"),
+                            new JProperty("requestId", context.RequestId.ToString()),
+                            new JProperty("gateway", context.Variables.ContainsKey("citadel-gateway") ? (string)context.Variables["citadel-gateway"] : "n/a"),
+                            new JProperty("class", context.Variables.ContainsKey("effective-class") ? (string)context.Variables["effective-class"] : "n/a"),
+                            new JProperty("route", context.Variables.ContainsKey("route") ? (string)context.Variables["route"] : "n/a"),
+                            new JProperty("error", context.LastError.Reason ?? "unknown")
+                        ).ToString(Newtonsoft.Json.Formatting.None);
+                    }</message>
+                    <metadata name="citadel.decision" value="backend-unavailable" />
+                    <metadata name="citadel.request-id" value="@(context.RequestId.ToString())" />
+                    <metadata name="citadel.gateway" value='@(context.Variables.ContainsKey("citadel-gateway") ? (string)context.Variables["citadel-gateway"] : "n/a")' />
+                    <metadata name="citadel.class" value='@(context.Variables.ContainsKey("effective-class") ? (string)context.Variables["effective-class"] : "n/a")' />
+                    <metadata name="citadel.route" value='@(context.Variables.ContainsKey("route") ? (string)context.Variables["route"] : "n/a")' />
+                </trace>
+                <return-response>
+                    <set-status code="503" reason="Service Unavailable" />
+                    <set-header name="Content-Type" exists-action="override">
+                        <value>application/json; charset=utf-8</value>
+                    </set-header>
+                    <set-header name="x-citadel-class" exists-action="override">
+                        <value>@(context.Variables.ContainsKey("effective-class") ? (string)context.Variables["effective-class"] : "n/a")</value>
+                    </set-header>
+                    <set-header name="x-citadel-route" exists-action="override">
+                        <value>@(context.Variables.ContainsKey("route") ? (string)context.Variables["route"] + " (unavailable)" : "n/a")</value>
+                    </set-header>
+                    <set-header name="x-citadel-gateway" exists-action="override">
+                        <value>@(context.Variables.ContainsKey("citadel-gateway") ? (string)context.Variables["citadel-gateway"] : "n/a")</value>
+                    </set-header>
+                    <set-header name="x-citadel-request-id" exists-action="override">
+                        <value>@(context.RequestId.ToString())</value>
+                    </set-header>
+                    <set-body>@{
+                        string route = context.Variables.ContainsKey("route") ? (string)context.Variables["route"] : "n/a";
+                        return new JObject(
+                            new JProperty("error", new JObject(
+                                new JProperty("code", "CitadelBackendUnavailable"),
+                                new JProperty("message", "Ziel '" + route + "' ist nicht erreichbar. Die Anfrage wurde bewusst nicht auf ein anderes Ziel umgeleitet (fail-safe)."),
+                                new JProperty("route", route)
+                            ))
+                        ).ToString(Newtonsoft.Json.Formatting.None);
+                    }</set-body>
+                </return-response>
+            </when>
+        </choose>
+        <!-- Any other error (for example the token budget of the access contract): record and pass through. -->
+        <trace source="hybrid-citadel" severity="error">
+            <message>@("citadel-error: " + (context.LastError != null ? context.LastError.Source + "/" + context.LastError.Reason : "unknown"))</message>
+            <metadata name="citadel.decision" value='@("error:" + (context.LastError != null ? context.LastError.Reason : "unknown"))' />
+            <metadata name="citadel.request-id" value="@(context.RequestId.ToString())" />
+            <metadata name="citadel.class" value='@(context.Variables.ContainsKey("effective-class") ? (string)context.Variables["effective-class"] : "n/a")' />
+            <metadata name="citadel.route" value='@(context.Variables.ContainsKey("route") ? (string)context.Variables["route"] : "n/a")' />
+        </trace>
+        <set-header name="x-citadel-class" exists-action="override">
+            <value>@(context.Variables.ContainsKey("effective-class") ? (string)context.Variables["effective-class"] : "n/a")</value>
+        </set-header>
+        <set-header name="x-citadel-route" exists-action="override">
+            <value>@(context.Variables.ContainsKey("route") ? (string)context.Variables["route"] : "n/a")</value>
+        </set-header>
+        <set-header name="x-citadel-request-id" exists-action="override">
+            <value>@(context.RequestId.ToString())</value>
+        </set-header>
+    </on-error>
+</policies>

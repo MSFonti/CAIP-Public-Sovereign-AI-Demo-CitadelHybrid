@@ -1,0 +1,146 @@
+# =============================================================================================
+# Simulated hospital data centre ("Spital-RZ") for the Hybrid AI Citadel demo.
+# HONEST NOTE: this is a SIMULATION on Docker. In production the self-hosted gateway runs on
+# Azure Local (Arc-enabled AKS, Helm or the Arc extension) and the local model on Foundry Local
+# on Azure Local. Docker is intended for evaluation and development only.
+#
+# Networks
+#   rz-lan  internal network of the hospital (no internet): klinik-app -> apim-gateway -> local-llm
+#   wan     uplink to Azure (outbound 443): configuration + telemetry of the gateway, C2/C0 calls,
+#           one-time model download. Cutting this link = offline test (see scripts/demo.*, step 7).
+#
+# Usage:  cp .env.example .env   (or let scripts/deploy.* write it)  ->  docker compose up -d
+# =============================================================================================
+name: hybrid-citadel
+
+services:
+  # Configuration backup volume must be owned by group 1001 (Learn: "Run a self-hosted gateway on
+  # Kubernetes in production" -> Configuration backup, mount path /apim/config).
+  gateway-config-init:
+    image: busybox:1.36
+    command: ["sh", "-c", "chgrp -R 1001 /apim/config && chmod -R 0775 /apim/config"]
+    volumes:
+      - gateway-config:/apim/config
+    restart: "no"
+
+  # Azure API Management self-hosted gateway v2 (Microsoft Artifact Registry).
+  # Pin a specific version (e.g. 2.x.y) for anything beyond a demo; "v2" is a rolling tag.
+  apim-gateway:
+    image: mcr.microsoft.com/azure-api-management/gateway:${GATEWAY_IMAGE_TAG:-v2}
+    container_name: apim-gateway
+    depends_on:
+      gateway-config-init:
+        condition: service_completed_successfully
+    environment:
+      config.service.endpoint: ${APIM_CONFIG_ENDPOINT:?Set APIM_CONFIG_ENDPOINT in onprem/.env}
+      config.service.auth: "GatewayKey ${APIM_GATEWAY_TOKEN:?Set APIM_GATEWAY_TOKEN in onprem/.env}"
+      telemetry.logs.std: text
+      telemetry.logs.std.level: info
+    ports:
+      - "${GATEWAY_HTTP_PORT:-8080}:8080"
+      - "${GATEWAY_HTTPS_PORT:-8081}:8081"
+    volumes:
+      # Configuration backup: lets a stopped gateway start again without a link to Azure.
+      - gateway-config:/apim/config
+    # Only needed for the Foundry Local variant on Linux hosts (Docker Desktop provides it already).
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    networks:
+      rz-lan:
+        aliases:
+          - apim-gateway
+      wan: {}
+    restart: unless-stopped
+
+  # Local OpenAI-compatible model runtime (stand-in for Foundry Local on Azure Local).
+  # Endpoint inside rz-lan: http://local-llm:11434/v1/chat/completions
+  ollama:
+    image: ollama/ollama:${OLLAMA_IMAGE_TAG:-latest}
+    container_name: local-llm
+    environment:
+      OLLAMA_KEEP_ALIVE: 24h
+    volumes:
+      - ollama-models:/root/.ollama
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+    networks:
+      rz-lan:
+        aliases:
+          - local-llm
+      wan: {}
+    restart: unless-stopped
+    # Optional NVIDIA GPU (Linux host with NVIDIA Container Toolkit):
+    # deploy:
+    #   resources:
+    #     reservations:
+    #       devices:
+    #         - driver: nvidia
+    #           count: all
+    #           capabilities: [gpu]
+
+  # One-shot init step: pulls the local model into the ollama volume (needs the wan link once).
+  model-pull:
+    image: ollama/ollama:${OLLAMA_IMAGE_TAG:-latest}
+    depends_on:
+      ollama:
+        condition: service_healthy
+    environment:
+      OLLAMA_HOST: http://local-llm:11434
+    entrypoint: ["ollama", "pull", "${LOCAL_MODEL:-phi4-mini}"]
+    networks:
+      - rz-lan
+    restart: "no"
+
+  # Token relay for the VM variant without account keys: the self-hosted gateway cannot call the Azure
+  # instance metadata service (IMDS) itself because it adds an X-Forwarded-For header, which IMDS rejects.
+  # This relay forwards only the managed identity token request and drops that header. It has no
+  # published port; only containers on the wan network can reach it. Outside Azure it simply fails.
+  imds-proxy:
+    image: nginx:${NGINX_IMAGE_TAG:-1.27-alpine}
+    container_name: imds-proxy
+    configs:
+      - source: imds-proxy-conf
+        target: /etc/nginx/conf.d/default.conf
+    networks:
+      wan:
+        aliases:
+          - imds-proxy
+    restart: unless-stopped
+
+  # Stand-in for a clinic application inside the hospital LAN (used by the demo scripts).
+  klinik-app:
+    image: curlimages/curl:${CURL_IMAGE_TAG:-latest}
+    container_name: klinik-app
+    entrypoint: ["sleep", "2147483647"]
+    networks:
+      - rz-lan
+    restart: unless-stopped
+
+configs:
+  imds-proxy-conf:
+    content: |
+      server {
+        listen 80;
+        location = /metadata/identity/oauth2/token {
+          proxy_pass http://169.254.169.254;
+          proxy_set_header Host 169.254.169.254;
+          proxy_set_header Metadata true;
+          proxy_set_header X-Forwarded-For "";
+        }
+      }
+
+networks:
+  rz-lan:
+    internal: true
+  wan:
+    driver: bridge
+    driver_opts:
+      # Fixed bridge name so onprem/offline-link.sh can block the uplink on Linux hosts.
+      com.docker.network.bridge.name: br-citadel-wan
+
+volumes:
+  gateway-config: {}
+  ollama-models: {}

@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Hybrid AI Citadel – Deployment Checklist (Swiss Healthcare Circle)</title>
+<style>
+body{font-family:system-ui,sans-serif;max-width:860px;margin:2rem auto;padding:0 1rem;color:#1b1b1b}
+header{position:sticky;top:0;background:#fff;padding:.6rem 0;border-bottom:1px solid #ddd}
+progress{width:100%;height:1.2rem}
+section{margin:1.5rem 0} .sub{color:#555;margin:.1rem 0 .6rem}
+ol{list-style:none;padding:0} li{padding:.45rem .6rem;border:1px solid #e3e3e3;border-radius:6px;margin:.35rem 0}
+li:has(input:checked){background:#eaf7ea;text-decoration:line-through;color:#555}
+.note{font-size:.85rem;color:#666;margin-left:1.6rem} code{background:#f2f2f2;padding:0 .25rem;border-radius:3px}
+button{margin-top:.5rem}
+</style></head><body>
+<header><h1>Hybrid AI Citadel – Deployment Checklist</h1>
+<p>Swiss Healthcare Circle · synthetic data only · progress is stored in this browser</p>
+<progress id="bar" max="21" value="0"></progress> <span id="txt"></span>
+<button id="reset">Reset</button></header>
+<section><h2>Stage 0 – Prerequisites</h2><p class="sub">Before anything is deployed</p><ol><li><label><input type="checkbox" data-id="s0-1"> <span>Azure CLI, Bicep, Docker Desktop + Compose v2, PowerShell 7.2+ installed</span></label><div class="note">Docker is not needed for the VM variant.</div></li><li><label><input type="checkbox" data-id="s0-2"> <span>Signed in: <code>az login</code> and <code>az account set --subscription "&lt;demo&gt;"</code></span></label></li><li><label><input type="checkbox" data-id="s0-3"> <span>Rights: Contributor + Owner / User Access Administrator / RBAC Administrator</span></label><div class="note">Needed for the role assignment APIM → Azure OpenAI.</div></li><li><label><input type="checkbox" data-id="s0-4"> <span>Model quota: gpt-5.1 (Standard, switzerlandnorth) and gpt-5.4-mini (DataZoneStandard, swedencentral), 10K TPM each</span></label></li><li><label><input type="checkbox" data-id="s0-5"> <span>Run <code>./scripts/check-prerequisites.ps1 -RegisterProviders</code> – no [FEHLT] left</span></label><div class="note">Writes the stage marker in <code>.citadel.state.json</code>.</div></li></ol></section>
+<section><h2>Stage 1 – Foundation</h2><p class="sub">Monitoring + model accounts (fast, no API Management yet)</p><ol><li><label><input type="checkbox" data-id="s1-6"> <span>Optional: set <code>$env:CITADEL_PUBLISHER_EMAIL</code> and capacities</span></label></li><li><label><input type="checkbox" data-id="s1-7"> <span>Run <code>./scripts/deploy.ps1 -Stage Foundation</code></span></label><div class="note">Creates resource group, Log Analytics, Application Insights, both AI accounts + model deployments.</div></li><li><label><input type="checkbox" data-id="s1-8"> <span>Check in the portal: both model deployments are 'Succeeded'</span></label></li></ol></section>
+<section><h2>Stage 2 – Platform (API Management + gateway)</h2><p class="sub">Allow about one hour for the first run – deploy at least one day before the event</p><ol><li><label><input type="checkbox" data-id="s2-9"> <span>Run <code>./scripts/deploy.ps1 -Stage Platform</code></span></label><div class="note">Developer tier: 30–40 min or more.</div></li><li><label><input type="checkbox" data-id="s2-10"> <span><code>.citadel.env</code>, <code>onprem/.env</code> and <code>requests/.env</code> were written (no secrets in the console)</span></label></li><li><label><input type="checkbox" data-id="s2-11"> <span>Portal: API Management → Gateways → <code>spital-rz-gateway</code> exists</span></label></li></ol></section>
+<section><h2>Stage 3 – Hospital data centre (simulated)</h2><p class="sub">Choose one variant</p><ol><li><label><input type="checkbox" data-id="s3-12"> <span>Docker: <code>./scripts/deploy.ps1 -Stage OnPrem</code> and wait for <code>docker compose logs -f model-pull</code></span></label><div class="note">Model download about 2.5 GB.</div></li><li><label><input type="checkbox" data-id="s3-13"> <span>or VM: <code>./scripts/deploy.ps1 -Stage Vm -SshPublicKeyFile … -AllowedIp &lt;ip&gt;/32</code></span></label></li><li><label><input type="checkbox" data-id="s3-14"> <span>Portal: gateway <code>spital-rz-gateway</code> shows as connected (heartbeat every minute)</span></label></li></ol></section>
+<section><h2>Stage 4 – Demo run</h2><p class="sub"></p><ol><li><label><input type="checkbox" data-id="s4-15"> <span>Warm-up: <code>./scripts/demo.ps1 -Step 1 -NoPause</code></span></label></li><li><label><input type="checkbox" data-id="s4-16"> <span>Full dress rehearsal: <code>./scripts/demo.ps1</code> – steps 1–8 all [OK]</span></label></li><li><label><input type="checkbox" data-id="s4-17"> <span>Gateway token valid beyond the event: <code>./scripts/get-gateway-token.ps1 -Days 7</code></span></label></li><li><label><input type="checkbox" data-id="s4-18"> <span>90-second video and screenshots recorded as fallback</span></label></li><li><label><input type="checkbox" data-id="s4-19"> <span>KQL query 2 and 3 from <code>kql/nachweis.kql</code> saved in the portal</span></label></li></ol></section>
+<section><h2>Stage 5 – Clean up</h2><p class="sub">After the event</p><ol><li><label><input type="checkbox" data-id="s5-20"> <span><code>./scripts/cleanup.ps1 -Purge</code> (containers, resource group, soft-deleted resources)</span></label></li><li><label><input type="checkbox" data-id="s5-21"> <span>Confirm no resource group <code>rg-hybrid-citadel-demo</code> remains</span></label></li></ol></section>
+
+<script>
+const key='citadel-checklist-v1',boxes=[...document.querySelectorAll('input[type=checkbox]')];
+const saved=JSON.parse(localStorage.getItem(key)||'{}');
+function upd(){const d=boxes.filter(b=>b.checked).length;bar.value=d;txt.textContent=d+' / '+boxes.length;
+localStorage.setItem(key,JSON.stringify(Object.fromEntries(boxes.map(b=>[b.dataset.id,b.checked]))));}
+boxes.forEach(b=>{b.checked=!!saved[b.dataset.id];b.addEventListener('change',upd)});
+reset.onclick=()=>{if(confirm('Reset all steps?')){boxes.forEach(b=>b.checked=false);upd()}};upd();
+</script></body></html>

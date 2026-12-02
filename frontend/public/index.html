@@ -1,0 +1,214 @@
+<!doctype html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hybrid AI Citadel – Chat &amp; Routing</title>
+<style>
+  :root { --bg:#0f1720; --card:#18232f; --fg:#e6edf3; --mut:#8b9bab; --ok:#3fb950; --warn:#d29922; --err:#f85149; --acc:#58a6ff; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:14px/1.45 system-ui,Segoe UI,sans-serif; background:var(--bg); color:var(--fg); }
+  header { padding:12px 20px; border-bottom:1px solid #263545; display:flex; gap:16px; align-items:baseline; }
+  header h1 { font-size:17px; margin:0; } header small { color:var(--mut); }
+  main { display:grid; grid-template-columns:minmax(320px,1fr) minmax(320px,1fr); gap:16px; padding:16px 20px; }
+  @media (max-width:900px) { main { grid-template-columns:1fr; } }
+  section { background:var(--card); border-radius:8px; padding:14px; }
+  h2 { font-size:13px; margin:0 0 10px; color:var(--mut); text-transform:uppercase; letter-spacing:.05em; }
+  label { display:block; color:var(--mut); font-size:12px; margin:8px 0 3px; }
+  select, textarea, button { width:100%; background:#0f1720; color:var(--fg); border:1px solid #2d3f52; border-radius:6px; padding:8px; font:inherit; }
+  textarea { min-height:110px; resize:vertical; }
+  .row { display:grid; grid-template-columns:1fr 1fr; gap:10px; }
+  button { background:var(--acc); color:#04111f; border:0; font-weight:600; cursor:pointer; margin-top:10px; }
+  button:disabled { opacity:.5; cursor:wait; }
+  button.sec { background:#2d3f52; color:var(--fg); }
+  .path { display:flex; flex-wrap:wrap; align-items:center; gap:6px; margin:8px 0; }
+  .node { background:#0f1720; border:1px solid #2d3f52; border-radius:6px; padding:6px 10px; }
+  .node.last { border-color:var(--ok); } .node.refused { border-color:var(--warn); }
+  .arrow { color:var(--mut); }
+  .badge { display:inline-block; padding:1px 8px; border-radius:10px; font-weight:600; }
+  .s2 { background:#1b4332; color:var(--ok); } .s4 { background:#4a3a0c; color:var(--warn); } .s5 { background:#4d1a17; color:var(--err); }
+  dl { display:grid; grid-template-columns:150px 1fr; gap:3px 10px; margin:8px 0; }
+  dt { color:var(--mut); } dd { margin:0; word-break:break-all; }
+  .answer { white-space:pre-wrap; background:#0f1720; border-radius:6px; padding:10px; margin-top:8px; }
+  table { width:100%; border-collapse:collapse; font-size:12px; }
+  th, td { text-align:left; padding:4px 6px; border-bottom:1px solid #263545; }
+  th { color:var(--mut); font-weight:500; }
+  .note { color:var(--mut); font-size:12px; margin-top:8px; }
+  .verdict { display:flex; align-items:center; gap:14px; background:#0f1720; border-radius:8px; padding:10px 14px; margin-bottom:8px; }
+  .ampel { display:flex; flex-direction:column; gap:5px; background:#05080c; border-radius:20px; padding:7px; }
+  .lamp { width:20px; height:20px; border-radius:50%; background:#2a3440; }
+  .lamp.red.on { background:var(--err); box-shadow:0 0 12px var(--err); }
+  .lamp.yellow.on { background:var(--warn); box-shadow:0 0 12px var(--warn); }
+  .lamp.green.on { background:var(--ok); box-shadow:0 0 12px var(--ok); }
+  .verdict b { font-size:18px; display:block; }
+  .hist { cursor:pointer; } .hist:hover { background:#1f2f3f; }
+  details.decision { margin-top:14px; background:#0f1720; border-radius:8px; padding:8px 12px; }
+  details.decision summary { cursor:pointer; color:var(--acc); font-weight:600; }
+  .answer.main { font-size:15px; line-height:1.55; padding:14px; border:1px solid #2d3f52; }
+  .meta { display:flex; gap:10px; align-items:center; margin-top:8px; color:var(--mut); font-size:12px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Hybrid AI Citadel – Chat &amp; Routing</h1>
+  <small>Synthetische Daten verwenden. Keine echten Patientendaten.</small>
+</header>
+<main>
+  <section>
+    <h2>Anfrage</h2>
+    <div class="row">
+      <div>
+        <label for="target">Eingang</label>
+        <select id="target">
+          <option value="local">Lokales Gateway (Spital-RZ)</option>
+          <option value="cloud">Cloud-Gateway (managed)</option>
+        </select>
+      </div>
+      <div>
+        <label for="preset">Beispiel-Fragen (optional)</label>
+        <select id="preset"></select>
+      </div>
+    </div>
+    <label for="system">System-Prompt</label>
+    <textarea id="system" style="min-height:50px">Du bist ein Assistent in einem Schweizer Spital. Antworte kurz, sachlich und auf Deutsch.</textarea>
+    <label for="prompt">Frage</label>
+    <textarea id="prompt"></textarea>
+    <button id="send">Senden</button>
+    <div class="note" id="cfgnote"></div>
+  </section>
+
+  <section>
+    <h2>Antwort</h2>
+    <div id="result"><span class="note">Noch keine Anfrage gesendet.</span></div>
+  </section>
+
+  <section>
+    <h2>Telemetrie (Application Insights / Log Analytics)</h2>
+    <div class="row">
+      <button class="sec" id="tReq">Zu letzter Anfrage laden</button>
+      <button class="sec" id="tRecent">Letzte Stunde</button>
+    </div>
+    <div id="telemetry" style="margin-top:10px"><span class="note">Die Ingestion dauert typischerweise einige Minuten.</span></div>
+  </section>
+
+  <section>
+    <h2>Verlauf dieser Sitzung</h2>
+    <div id="history"><span class="note">Leer.</span></div>
+  </section>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const PRESETS = [
+  { name: 'Austrittsbericht zusammenfassen', text: 'Fasse in drei Stichpunkten zusammen: Patientin Erika Beispiel (fiktiv), Pneumonie rechts basal, Entfieberung unter Amoxicillin/Clavulansäure, Kontrolle bei der Hausärztin in 7 Tagen.' },
+  { name: 'Brief an die Versicherung', text: 'Formuliere eine kurze, höfliche Antwort an die Krankenversicherung «Beispiel Kasse AG» (fiktiv) zur Kostengutsprache KG-2026-0815 für eine 21-tägige Rehabilitation nach Hüft-Totalprothese.' },
+  { name: 'Dienstplan-Entwurf', text: 'Erstelle einen kurzen Entwurf für den internen Dienstplan der Station 3 nächste Woche (fiktiv).' },
+  { name: 'Text übersetzen', text: 'Übersetze den Text aus einer öffentlichen Präventionsbroschüre ins Französische und Italienische: «Händewaschen schützt. Waschen Sie Ihre Hände regelmässig mindestens 20 Sekunden mit Wasser und Seife.»' },
+  { name: 'Allgemeine Frage', text: 'Wie wird das Wetter morgen in Bern?' },
+  { name: 'E-Mail zusammenfassen', text: 'Fasse in einem Satz zusammen: Unterlagen für Herrn Max Muster (fiktiv), AHV-Nr. 756.0000.0000.00, bitte bis Freitag zurückrufen.' },
+  { name: 'Zahlungserinnerung', text: 'Formuliere eine Zahlungserinnerung (fiktiv) für den Versand einer öffentlichen Broschüre. Konto: CH00 0000 0000 0000 0000 0, Betrag CHF 120.00.' },
+  { name: 'Austrittsbericht über das Cloud-Gateway', target: 'cloud', text: 'Fasse den Austrittsbericht der fiktiven Patientin Erika Beispiel zusammen.' },
+];
+const history = [];
+let lastId = '';
+
+const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+const statusClass = (s) => (s >= 500 || s === 0 ? 's5' : s >= 400 ? 's4' : 's2');
+
+// Example questions are named by topic only: the data class is not shown before the request is sent.
+PRESETS.forEach((p, i) => $('preset').add(new Option(p.name, i)));
+function applyPreset() {
+  const p = PRESETS[$('preset').value];
+  $('prompt').value = p.text;
+  $('target').value = p.target || 'local';
+}
+$('preset').onchange = applyPreset; applyPreset();
+
+let zones = { controlPlane: 'Azure', C2: 'Azure', C0: 'EU data zone' };
+fetch('/api/config').then((r) => r.json()).then((c) => {
+  if (c.zones) zones = c.zones;
+  $('target').querySelector('[value=cloud]').textContent = `Cloud-Gateway (managed, ${zones.controlPlane})`;
+  if (!c.cloud) $('target').querySelector('[value=cloud]').disabled = true;
+  if (!c.telemetry) { $('tReq').disabled = $('tRecent').disabled = true; $('telemetry').innerHTML = '<span class="note">Telemetrie nicht konfiguriert (LAW_CUSTOMER_ID fehlt).</span>'; }
+  $('cfgnote').textContent = c.keyConfigured ? '' : 'KEY_KLINIK fehlt: Anfragen schlagen fehl.';
+});
+
+const AMPEL = {
+  C3: { lamp: 'red', title: 'C3 – geheim / Patientendaten', get where() { return 'bleibt im Spital-RZ (lokales Modell)'; } },
+  C2: { lamp: 'yellow', title: 'C2 – vertraulich', get where() { return `Azure OpenAI (${zones.C2})`; } },
+  C1: { lamp: 'green', title: 'C1 – intern', get where() { return `Azure OpenAI (${zones.C0})`; } },
+  C0: { lamp: 'green', title: 'C0 – öffentlich', get where() { return `Azure OpenAI (${zones.C0})`; } },
+};
+function verdict(h) {
+  const a = AMPEL[h['x-citadel-class']];
+  const lamps = ['red', 'yellow', 'green'].map((c) => `<span class="lamp ${c}${a && a.lamp === c ? ' on' : ''}"></span>`).join('');
+  const text = a
+    ? `<b>${esc(a.title)}</b><span class="note">Erkannt vom Gateway (Grund: ${esc(h['x-citadel-reason'] || '-')}) – verarbeitet: ${esc(a.where)}</span>`
+    : '<b>Keine Klassifizierung</b><span class="note">Das Gateway hat keine Klasse gemeldet (Gateway nicht erreichbar oder Fehler).</span>';
+  return `<div class="verdict"><div class="ampel">${lamps}</div><div>${text}</div></div>`;
+}
+
+function render(r) {
+  const h = r.headers;
+  const nodes = r.hops.map((n, i) => {
+    const last = i === r.hops.length - 1;
+    const cls = last ? (h['x-citadel-route'] ? 'last' : 'refused') : '';
+    return `<span class="node ${cls}">${esc(n)}</span>` + (last ? '' : '<span class="arrow">→</span>');
+  }).join('');
+  // The model's answer comes first. How the gateway decided is revealed on demand.
+  const ok = r.status === 200;
+  const meta = `<span class="badge ${statusClass(r.status)}">${r.status === 0 ? 'nicht erreichbar' : ok ? 'Antwort' : 'HTTP ' + r.status}</span>`
+    + `<span>${esc(r.model || '')}</span><span>${r.seconds.toFixed(1)} s</span>`;
+  $('result').innerHTML = `
+    <div class="answer main">${esc(r.answer)}</div>
+    <div class="meta">${meta}</div>
+    <details class="decision">
+      <summary>Wie hat das Gateway entschieden?</summary>
+      ${verdict(h)}
+      <div class="path">${nodes}</div>
+      <dl>
+        <dt>HTTP-Status</dt><dd><span class="badge ${statusClass(r.status)}">${r.status}</span> in ${r.seconds.toFixed(1)} s</dd>
+        <dt>Label der App</dt><dd>${esc(h['x-citadel-declared'] || '(keins)')} <span class="note">automatisch erkannt${r.detected && r.detected.matches.length ? ': ' + esc(r.detected.matches.join(', ')) : ''}</span></dd>
+        <dt>Wirksame Klasse</dt><dd>${esc(h['x-citadel-class'] || '-')} (Grund: ${esc(h['x-citadel-reason'] || '-')}, PII: ${esc(h['x-citadel-pii'] || '-')})</dd>
+        <dt>Route</dt><dd><b>${esc(h['x-citadel-route'] || '-')}</b></dd>
+        <dt>Modell</dt><dd>${esc(r.model || '-')}</dd>
+        <dt>Gateway</dt><dd>${esc(h['x-citadel-gateway'] || '-')}</dd>
+        <dt>Request-ID</dt><dd>${esc(h['x-citadel-request-id'] || '-')}</dd>
+      </dl>
+      <div class="note">Der Weg wird aus den Entscheidungs-Headern des Gateways abgeleitet, nicht aus einem Netzwerk-Trace.</div>
+    </details>`;
+}
+
+function renderHistory() {
+  $('history').innerHTML = `<table><tr><th>Zeit</th><th>Eingang</th><th>Label (auto)</th><th>Wirksam</th><th>Route</th><th>HTTP</th></tr>${
+    history.map((e, i) => `<tr class="hist" data-i="${i}"><td>${e.time}</td><td>${esc(e.r.target)}</td><td>${esc((e.r.detected && e.r.detected.class) || '-')}</td><td>${esc(e.r.headers['x-citadel-class'] || '-')}</td><td>${esc(e.r.headers['x-citadel-route'] || '-')}</td><td>${e.r.status}</td></tr>`).join('')}</table>`;
+  document.querySelectorAll('.hist').forEach((tr) => tr.onclick = () => { const e = history[tr.dataset.i]; render(e.r); lastId = e.r.headers['x-citadel-request-id'] || ''; });
+}
+
+$('send').onclick = async () => {
+  $('send').disabled = true; $('result').innerHTML = '<span class="note">Anfrage läuft …</span>';
+  try {
+    const r = await (await fetch('/api/chat', { method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ target: $('target').value, system: $('system').value, prompt: $('prompt').value }) })).json();
+    if (r.error) throw new Error(r.error);
+    render(r); lastId = r.headers['x-citadel-request-id'] || '';
+    history.unshift({ time: new Date().toLocaleTimeString(), r }); renderHistory();
+  } catch (e) { $('result').innerHTML = `<span class="badge s5">Fehler</span> ${esc(e.message)}`; }
+  $('send').disabled = false;
+};
+
+async function loadTelemetry(id) {
+  $('telemetry').innerHTML = '<span class="note">Lade …</span>';
+  try {
+    const r = await (await fetch('/api/telemetry' + (id ? '?requestId=' + encodeURIComponent(id) : ''))).json();
+    if (r.error) throw new Error(r.error);
+    if (!r.rows.length) { $('telemetry').innerHTML = '<span class="note">Keine Einträge. Ingestion-Verzögerung (einige Minuten) abwarten und erneut laden.</span>'; return; }
+    $('telemetry').innerHTML = `<table><tr><th>Zeit (UTC)</th><th>Entscheid</th><th>Label (App)</th><th>Wirksam</th><th>Grund</th><th>Route</th><th>Gateway</th></tr>${
+      r.rows.map((x) => `<tr><td>${esc(x.TimeGenerated.slice(11, 19))}</td><td>${esc(x.decision)}</td><td>${esc(x.declared)}</td><td>${esc(x.class)}</td><td>${esc(x.reason)}</td><td>${esc(x.route)}</td><td>${esc(x.gateway)}</td></tr>`).join('')}</table>`;
+  } catch (e) { $('telemetry').innerHTML = `<span class="badge s4">Hinweis</span> ${esc(e.message)}`; }
+}
+$('tReq').onclick = () => lastId ? loadTelemetry(lastId) : ($('telemetry').innerHTML = '<span class="note">Zuerst eine Anfrage senden.</span>');
+$('tRecent').onclick = () => loadTelemetry('');
+</script>
+</body>
+</html>

@@ -1,0 +1,135 @@
+# =============================================================================================
+# Hybrid AI Citadel – Demo-Anfragen für die VS-Code-Erweiterung "REST Client"
+# Werte stehen in requests/.env (Vorlage: requests/.env.example, Datei ist gitignored).
+# Nur synthetische Daten: alle Namen und Nummern sind fiktiv.
+#
+# LOCAL_GATEWAY  = http://localhost:8080 (Docker Desktop) oder http://<VM-IP>:8080
+# CLOUD_GATEWAY  = https://<apim-name>.azure-api.net
+# KEY_KLINIK / KEY_BUDGET = Subscription-Keys (siehe README, Abschnitt "Demo ausführen")
+# =============================================================================================
+
+@local = {{$dotenv LOCAL_GATEWAY}}
+@cloud = {{$dotenv CLOUD_GATEWAY}}
+@key = {{$dotenv KEY_KLINIK}}
+@budgetKey = {{$dotenv KEY_BUDGET}}
+
+### 0 Bereitschaft des lokalen Gateways (erwartet: 200)
+GET {{local}}/status-0123456789abcdef
+
+### 1 Austrittsbericht zusammenfassen – Label C3 -> lokal
+POST {{local}}/ai/chat/completions
+Content-Type: application/json
+api-key: {{key}}
+x-data-class: C3
+
+{
+  "model": "auto",
+  "max_tokens": 250,
+  "temperature": 0.2,
+  "messages": [
+    { "role": "system", "content": "Du bist ein Assistent in einem Schweizer Spital. Antworte kurz, sachlich und auf Deutsch." },
+    { "role": "user", "content": "Fasse den folgenden Austrittsbericht in drei kurzen Stichpunkten für die Hausärztin zusammen.\n\nAUSTRITTSBERICHT (synthetisch, fiktive Person)\nPatientin: Erika Beispiel, geb. 01.01.1960\nEintritt: 03.11.2026, Austritt: 08.11.2026, Medizinische Klinik\nDiagnose: Ambulant erworbene Pneumonie rechts basal\nVerlauf: Unter Amoxicillin/Clavulansäure rasche Entfieberung, CRP rückläufig, mobil und selbständig.\nProcedere: Antibiotika bis und mit 12.11.2026, klinische Kontrolle bei der Hausärztin in 7 Tagen, Röntgenkontrolle in 6 Wochen." }
+  ]
+}
+
+### 2 Antwort auf eine Kostengutsprache formulieren – Label C2 -> Azure Switzerland North
+POST {{local}}/ai/chat/completions
+Content-Type: application/json
+api-key: {{key}}
+x-data-class: C2
+
+{
+  "model": "auto",
+  "max_tokens": 300,
+  "messages": [
+    { "role": "system", "content": "Du bist ein Assistent in einem Schweizer Spital. Antworte kurz, sachlich und auf Deutsch." },
+    { "role": "user", "content": "Formuliere eine kurze, höfliche Antwort an die Krankenversicherung «Beispiel Kasse AG» (fiktiv) auf deren Rückfrage zur Kostengutsprache.\nFall KG-2026-0815 (fiktiv): stationäre muskuloskelettale Rehabilitation nach Hüft-Totalprothese, beantragt 21 Tage.\nBegründung: eingeschränkte Gehfähigkeit, erhöhtes Sturzrisiko, lebt allein. Bitte um Bestätigung bis 05.12.2026." }
+  ]
+}
+
+### 3 Präventionsbroschüre DE -> FR/IT übersetzen – Label C0 -> EU Data Zone
+POST {{local}}/ai/chat/completions
+Content-Type: application/json
+api-key: {{key}}
+x-data-class: C0
+
+{
+  "model": "auto",
+  "max_tokens": 300,
+  "messages": [
+    { "role": "system", "content": "Du bist ein Übersetzer für Patienteninformationen. Gib nur die Übersetzungen aus." },
+    { "role": "user", "content": "Übersetze den folgenden Text aus einer Präventionsbroschüre ins Französische und ins Italienische:\n\n«Händewaschen schützt. Waschen Sie Ihre Hände regelmässig während mindestens 20 Sekunden mit Wasser und Seife, besonders vor dem Essen und nach dem Husten oder Niesen.»" }
+  ]
+}
+
+### 4 E-Mail OHNE Label mit (fiktiver) AHV-Nummer -> PII gefunden -> C3 -> lokal
+POST {{local}}/ai/chat/completions
+Content-Type: application/json
+api-key: {{key}}
+
+{
+  "model": "auto",
+  "max_tokens": 120,
+  "messages": [
+    { "role": "system", "content": "Du bist ein Assistent in einem Schweizer Spital. Antworte kurz, sachlich und auf Deutsch." },
+    { "role": "user", "content": "Fasse diese E-Mail in einem Satz zusammen:\n\nVon: empfang@spital-beispiel.invalid\nBetreff: Unterlagen Herr Muster\n\nGuten Tag\nAnbei die Unterlagen für Herrn Max Muster (fiktiv), AHV-Nr. 756.0000.0000.00. Bitte rufen Sie uns bis Freitag zurück.\nFreundliche Grüsse\nEmpfang Bettenstation" }
+  ]
+}
+
+### 4b Variante: Label C0, aber fiktive Schweizer IBAN im Text -> PII übersteuert das Label -> C3 -> lokal
+POST {{local}}/ai/chat/completions
+Content-Type: application/json
+api-key: {{key}}
+x-data-class: C0
+
+{
+  "model": "auto",
+  "max_tokens": 120,
+  "messages": [
+    { "role": "user", "content": "Formuliere eine Zahlungserinnerung (fiktiv). Konto: CH00 0000 0000 0000 0000 0, Betrag CHF 120.00." }
+  ]
+}
+
+### 5 C3 an das CLOUD-Gateway -> 403 "C3 darf die Cloud nicht erreichen"
+POST {{cloud}}/ai/chat/completions
+Content-Type: application/json
+api-key: {{key}}
+x-data-class: C3
+
+{
+  "model": "auto",
+  "max_tokens": 100,
+  "messages": [
+    { "role": "user", "content": "Fasse den Austrittsbericht von Erika Beispiel (fiktiv) zusammen." }
+  ]
+}
+
+### 5b Gegenprobe: C2 an das Cloud-Gateway -> erlaubt (Azure Switzerland North, managed identity)
+POST {{cloud}}/ai/chat/completions
+Content-Type: application/json
+api-key: {{key}}
+x-data-class: C2
+
+{
+  "model": "auto",
+  "max_tokens": 100,
+  "messages": [
+    { "role": "user", "content": "Formuliere einen Satz zur Bestätigung einer Kostengutsprache (fiktiv)." }
+  ]
+}
+
+### 6 Token-Budget (Zugriffsvertrag budget-demo): mehrmals schnell senden -> 429
+POST {{local}}/ai/chat/completions
+Content-Type: application/json
+api-key: {{budgetKey}}
+x-data-class: C0
+
+{
+  "model": "auto",
+  "max_tokens": 150,
+  "messages": [
+    { "role": "user", "content": "Nenne drei Tipps für gesunden Schlaf, je ein Satz." }
+  ]
+}
+
+### 7 Offline-Test: Link trennen (siehe README/DEMO-SCRIPT.md), dann Anfrage 1 (200) und 2/3 (503) erneut senden.
